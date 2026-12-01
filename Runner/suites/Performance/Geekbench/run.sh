@@ -56,6 +56,18 @@ PROGRESS_HEARTBEAT_SECS="${GEEKBENCH_PROGRESS_HEARTBEAT_SECS:-15}"
 
 UNLOCK_EMAIL="${GEEKBENCH_UNLOCK_EMAIL:-}"
 UNLOCK_KEY="${GEEKBENCH_UNLOCK_KEY:-}"
+# Where to look for GEEKBENCH_UNLOCK_EMAIL= / GEEKBENCH_UNLOCK_KEY= lines when
+# they are not in the environment. "auto" means the LAVA job secrets file
+# (/lava-<job>/secrets, written from the job's top-level "secrets:").
+GB_SECRETS_FILE="${GEEKBENCH_SECRETS_FILE:-auto}"
+
+# Fetch Geekbench from URL (a Geekbench Linux tarball) when the binary is not
+# already on the board. Empty means never download.
+GB_URL="${GEEKBENCH_URL:-}"
+GB_FETCH_DIR="${GEEKBENCH_FETCH_DIR:-}"
+
+# Also report every workload score (not only the summary scores) as a metric.
+GB_PER_WORKLOAD="${GEEKBENCH_PER_WORKLOAD:-1}"
 
 GB_LOAD_FILE="${GEEKBENCH_LOAD_FILE:-}"
 GB_SAVE_FILE="${GEEKBENCH_SAVE_FILE:-}"
@@ -98,10 +110,16 @@ Script options (handled by this wrapper):
   --runs N                        Number of benchmark runs (default: ${RUNS})
   --core-list LIST                Pin Geekbench using taskset -c LIST
   --bin|-bin PATH                 Geekbench binary (file/dir/command)
-  --unlock EMAIL KEY              Unlock Geekbench (if supported)
+  --unlock EMAIL KEY              Unlock Geekbench (prefer GEEKBENCH_UNLOCK_EMAIL/KEY or
+                                  --secrets-file: arguments show up in ps and logs)
+  --secrets-file FILE|auto|""     File with GEEKBENCH_UNLOCK_EMAIL=/GEEKBENCH_UNLOCK_KEY=
+                                  lines; auto = LAVA job secrets (default: ${GB_SECRETS_FILE})
+  --url URL                       Download Geekbench from URL (tarball) if not installed
+  --fetch-dir DIR                 Where to unpack the download (default: OUTDIR/geekbench-dist)
+  --per-workload 0|1              Report each workload score as a metric (default: ${GB_PER_WORKLOAD})
   --no-perf-gov                   Do not force CPU governor to performance
   --progress-heartbeat N          Progress heartbeat seconds (default: ${PROGRESS_HEARTBEAT_SECS})
- 
+
 Geekbench convenience options (parsed/validated by this wrapper, then passed to Geekbench if supported):
   --no-upload                     Default behavior (if supported)
   --upload
@@ -139,6 +157,11 @@ Examples:
  
 Notes:
   - Script always exits 0 and writes PASS/FAIL/SKIP to .res
+  - Results are never uploaded unless --upload is given. Without a Geekbench
+    license, Geekbench runs in tryout mode, which uploads every result, so the
+    script SKIPs instead of running (no license, failed unlock, or a binary
+    without --no-upload).
+  - Scores are written to OUTDIR/metrics.txt for send-metrics-to-lava.sh.
 EOF
 }
 
@@ -180,6 +203,10 @@ while [ $# -gt 0 ]; do
     --bin|-bin) shift; GB_BIN=${1:-}; shift ;;
 
     --unlock) shift; UNLOCK_EMAIL=${1:-}; shift; UNLOCK_KEY=${1:-}; shift ;;
+    --secrets-file) shift; GB_SECRETS_FILE=${1:-}; shift ;;
+    --url) shift; GB_URL=${1:-}; shift ;;
+    --fetch-dir) shift; GB_FETCH_DIR=${1:-}; shift ;;
+    --per-workload) shift; GB_PER_WORKLOAD=${1:-}; shift ;;
     --no-perf-gov) SET_PERF_GOV="0"; shift ;;
     --progress-heartbeat) shift; PROGRESS_HEARTBEAT_SECS=${1:-}; shift ;;
 
@@ -223,6 +250,12 @@ done
 # -----------------------------------------------------------------------------
 # Setup
 # -----------------------------------------------------------------------------
+# LAVA passes empty strings for unset params ("--res-file ''")
+[ -n "${OUTDIR:-}" ] || OUTDIR=$OUTDIR_DEFAULT
+[ -n "${RES_FILE:-}" ] || RES_FILE=$RES_FILE_DEFAULT
+[ -n "${GB_BIN:-}" ] || GB_BIN=geekbench_aarch64
+[ -n "${GB_FETCH_DIR:-}" ] || GB_FETCH_DIR="$OUTDIR/geekbench-dist"
+
 mkdir -p "$OUTDIR" 2>/dev/null || true
 : >"$RES_FILE" 2>/dev/null || true
 
@@ -252,6 +285,81 @@ WORKLOADS_CSV="$OUTDIR/geekbench_workloads.csv"
 FINAL_SUMMARY_TXT="$OUTDIR/geekbench_final_summary.txt"
 HELP_FILE="$OUTDIR/geekbench_help.txt"
 UNLOCK_LOG="$OUTDIR/geekbench_unlock.log"
+METRICS_FILE="$OUTDIR/metrics.txt"
+: >"$METRICS_FILE" 2>/dev/null || true
+
+gb_skip() {
+  log_skip "$TESTNAME SKIP - $*"
+  echo "$TESTNAME SKIP" >"$RES_FILE" 2>/dev/null || true
+  if [ "${GB_FETCHED:-0}" = "1" ]; then
+    rm -rf "$GB_FETCH_DIR" 2>/dev/null || true
+  fi
+  exit 0
+}
+
+# gb_secret NAME FILE: value of a NAME=value line (LAVA writes them unquoted)
+gb_secret() {
+  sed -n "s/^$1=//p" "$2" 2>/dev/null | tail -n 1 | sed "s/^'\(.*\)'\$/\1/; s/^\"\(.*\)\"\$/\1/"
+}
+
+# gb_mask_file FILE: replace the license email and key with *** in FILE
+gb_mask_file() {
+  [ -f "$1" ] || return 0
+  [ -n "${UNLOCK_EMAIL:-}${UNLOCK_KEY:-}" ] || return 0
+  GB_M1="${UNLOCK_EMAIL:-}" GB_M2="${UNLOCK_KEY:-}" awk '
+    function rep(s, t,   i, out) {
+      if (t == "") return s
+      out = ""
+      while ((i = index(s, t)) > 0) { out = out substr(s, 1, i - 1) "***"; s = substr(s, i + length(t)) }
+      return out s
+    }
+    { print rep(rep($0, ENVIRON["GB_M1"]), ENVIRON["GB_M2"]) }
+  ' "$1" >"$1.masked" 2>/dev/null && mv "$1.masked" "$1"
+}
+
+# gb_fix_clock URL: lab boards often boot with the clock at 1970, which makes
+# every TLS certificate "not yet valid" (download and license check). Take the
+# time from the server's Date header (an unauthenticated HEAD).
+gb_fix_clock() {
+  [ "$(date +%Y 2>/dev/null || echo 0)" -lt 2020 ] || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+  srv_date="$(curl -skI --max-time 30 "$1" 2>/dev/null \
+    | awk 'tolower($1) == "date:" {
+        # "Date: Tue, 28 Oct 2026 09:00:00 GMT" -> "2026-10-28 09:00:00",
+        # a form both GNU and busybox date -s accept.
+        m = index("JanFebMarAprMayJunJulAugSepOctNovDec", $4)
+        if (m) printf "%04d-%02d-%02d %s\n", $5, (m + 2) / 3, $3, $6
+        exit
+      }')"
+  if [ -n "$srv_date" ] && TZ=UTC date -s "$srv_date" >/dev/null 2>&1; then
+    log_info "Geekbench: clock was unset; set from server Date header: $(date)"
+  else
+    log_warn "Geekbench: clock is unset and could not be set from the server"
+  fi
+}
+
+# gb_fetch URL DIR: download and unpack a Geekbench Linux tarball into DIR
+gb_fetch() {
+  url=$1
+  dir=$2
+  rm -rf "$dir" 2>/dev/null || true
+  mkdir -p "$dir" || return 1
+  tarball="$dir/geekbench.tar.gz"
+  gb_fix_clock "$url"
+  log_info "Geekbench: downloading ${url%%\?*}"
+  if command -v curl >/dev/null 2>&1; then
+    curl -sSfL --retry 3 --connect-timeout 30 -o "$tarball" "$url" || { rm -f "$tarball"; return 1; }
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -O "$tarball" "$url" || { rm -f "$tarball"; return 1; }
+  else
+    log_warn "Geekbench: neither curl nor wget is available"
+    return 1
+  fi
+  log_info "Geekbench: downloaded $(wc -c <"$tarball" 2>/dev/null | tr -d ' ') bytes, unpacking"
+  tar -xzf "$tarball" -C "$dir" || { rm -f "$tarball"; return 1; }
+  rm -f "$tarball"
+  return 0
+}
 
 log_info "Geekbench runner:"
 log_info " OUTDIR : $OUTDIR"
@@ -279,16 +387,93 @@ fi
 # -----------------------------------------------------------------------------
 # Resolve Geekbench binary
 # -----------------------------------------------------------------------------
+GB_FETCHED=0
 GB_REAL_BIN=$(perf_geekbench_resolve_bin_and_fix_perms "$GB_BIN" 2>/dev/null || true)
+if { [ -z "${GB_REAL_BIN:-}" ] || [ ! -x "$GB_REAL_BIN" ]; } && [ -n "${GB_URL:-}" ]; then
+  log_info "Geekbench: $GB_BIN not installed, fetching it"
+  if gb_fetch "$GB_URL" "$GB_FETCH_DIR"; then
+    GB_FETCHED=1
+    # the tarball holds one Geekbench-<version>-<platform>/ directory
+    want=$(basename "$GB_BIN")
+    found=$(find "$GB_FETCH_DIR" -type f -name "$want" 2>/dev/null | head -n 1)
+    [ -n "$found" ] || found=$(find "$GB_FETCH_DIR" -type f -name 'geekbench_aarch64' 2>/dev/null | head -n 1)
+    if [ -n "$found" ]; then
+      GB_REAL_BIN=$(perf_geekbench_resolve_bin_and_fix_perms "$found" 2>/dev/null || true)
+    fi
+  else
+    log_warn "Geekbench: download failed: ${GB_URL%%\?*}"
+  fi
+fi
 if [ -z "${GB_REAL_BIN:-}" ] || [ ! -x "$GB_REAL_BIN" ]; then
-  log_skip "$TESTNAME SKIP - geekbench binary not found or not executable"
   log_skip " Requested : $GB_BIN"
-  echo "$TESTNAME SKIP" >"$RES_FILE" 2>/dev/null || true
-  exit 0
+  [ -n "${GB_URL:-}" ] && log_skip " URL : ${GB_URL%%\?*}"
+  gb_skip "geekbench binary not found or not executable"
 fi
 
 log_info "Geekbench:"
 log_info " Resolved : $GB_REAL_BIN"
+
+# -----------------------------------------------------------------------------
+# License. Tryout mode uploads every result to the Geekbench Browser, so
+# unless --upload was asked for, only run unlocked with --no-upload.
+# -----------------------------------------------------------------------------
+if [ -z "${UNLOCK_EMAIL:-}" ] || [ -z "${UNLOCK_KEY:-}" ]; then
+  sf=$GB_SECRETS_FILE
+  if [ "$sf" = "auto" ]; then
+    lava_dir="$(find /lava-* -maxdepth 0 -type d 2>/dev/null | grep -E '^/lava-[0-9]+$' | sort | tail -n 1)"
+    sf="${lava_dir:+$lava_dir/secrets}"
+  fi
+  if [ -n "$sf" ] && [ -r "$sf" ]; then
+    [ -n "${UNLOCK_EMAIL:-}" ] || UNLOCK_EMAIL=$(gb_secret GEEKBENCH_UNLOCK_EMAIL "$sf")
+    [ -n "${UNLOCK_KEY:-}" ] || UNLOCK_KEY=$(gb_secret GEEKBENCH_UNLOCK_KEY "$sf")
+    log_info "Geekbench: license from $sf: $([ -n "$UNLOCK_EMAIL" ] && [ -n "$UNLOCK_KEY" ] && echo found || echo 'not set')"
+  fi
+fi
+
+NO_UPLOAD_MODE=1
+[ "${GB_UPLOAD:-}" = "1" ] && NO_UPLOAD_MODE=0
+case " ${GEEKBENCH_ARGS:-} ${FORWARD_ARGS:-} " in
+  *" --upload "*)
+    [ "$NO_UPLOAD_MODE" = "1" ] && gb_skip "--upload in the raw Geekbench args conflicts with no-upload mode (use --upload)"
+    ;;
+esac
+
+[ -n "${GB_URL:-}" ] && gb_fix_clock "$GB_URL"
+[ -n "${GB_URL:-}" ] || gb_fix_clock "https://www.geekbench.com/"
+
+: >"$HELP_FILE" 2>/dev/null || true
+if [ -n "${UNLOCK_EMAIL:-}" ] && [ -n "${UNLOCK_KEY:-}" ]; then
+  log_info "Geekbench unlock:"
+  log_info " Email : (provided)"
+  log_info " Log : $UNLOCK_LOG"
+  # not perf_geekbench_unlock_if_requested: that tees the output to the console
+  # before it can be masked
+  "$GB_REAL_BIN" --unlock "$UNLOCK_EMAIL" "$UNLOCK_KEY" </dev/null >"$UNLOCK_LOG" 2>&1
+  unlock_rc=$?
+  gb_mask_file "$UNLOCK_LOG"
+  while IFS= read -r line; do
+    [ -n "$line" ] && log_info " geekbench: $line"
+  done <"$UNLOCK_LOG"
+  if [ "$unlock_rc" -ne 0 ] || grep -qi 'make sure your license\|error' "$UNLOCK_LOG" 2>/dev/null; then
+    if [ "$NO_UPLOAD_MODE" = "1" ]; then
+      gb_skip "Geekbench unlock failed (rc $unlock_rc); not running in tryout mode, which uploads results"
+    fi
+    log_warn "Geekbench unlock failed, rc, $unlock_rc, continuing (--upload)"
+  fi
+elif [ "$NO_UPLOAD_MODE" = "1" ]; then
+  gb_skip "no Geekbench license (GEEKBENCH_UNLOCK_EMAIL/KEY); tryout mode uploads every result, not running"
+fi
+
+"$GB_REAL_BIN" --help </dev/null >"$HELP_FILE" 2>&1 || true
+if [ "$NO_UPLOAD_MODE" = "1" ]; then
+  if ! grep -q -- '--no-upload' "$HELP_FILE" 2>/dev/null; then
+    gb_skip "this Geekbench has no --no-upload option (still in tryout mode?); not running"
+  fi
+  if grep -qi 'automatically uploads' "$HELP_FILE" 2>/dev/null; then
+    gb_skip "Geekbench reports tryout mode (results are uploaded); not running"
+  fi
+  log_info "Geekbench: unlocked, results stay on the board (--no-upload)"
+fi
 
 # -----------------------------------------------------------------------------
 # Optional CPU governor to performance
@@ -302,22 +487,12 @@ cleanup() {
   if [ "$SET_PERF_GOV" = "1" ]; then
     restore_governor || true
   fi
+  # the download is ~200 MB; leave the space to the suites that run next
+  if [ "${GB_FETCHED:-0}" = "1" ]; then
+    rm -rf "$GB_FETCH_DIR" 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT INT TERM
-
-# -----------------------------------------------------------------------------
-# Unlock (if requested) then capture --help
-# -----------------------------------------------------------------------------
-: >"$HELP_FILE" 2>/dev/null || true
-
-if [ -n "${UNLOCK_EMAIL:-}" ] && [ -n "${UNLOCK_KEY:-}" ]; then
-  log_info "Geekbench unlock:"
-  log_info " Email : (provided)"
-  log_info " Log : $UNLOCK_LOG"
-  perf_geekbench_unlock_if_requested "$GB_REAL_BIN" "$UNLOCK_EMAIL" "$UNLOCK_KEY" "$UNLOCK_LOG" || true
-fi
-
-"$GB_REAL_BIN" --help >"$HELP_FILE" 2>&1 || true
 
 # -----------------------------------------------------------------------------
 # Build Geekbench args (consumes all parsed vars)
@@ -526,6 +701,7 @@ perf_geekbench_workloads_csv_init "$WORKLOADS_CSV"
 # -----------------------------------------------------------------------------
 OK_PARSED=0
 any_rc_fail=0
+uploaded=0
 
 i=1
 while [ "$i" -le "$RUNS" ]; do
@@ -559,6 +735,11 @@ while [ "$i" -le "$RUNS" ]; do
   if [ "$rc" -ne 0 ]; then
     any_rc_fail=1
     log_warn "Geekbench run failed: iter, $i, rc, $rc"
+  fi
+  gb_mask_file "$run_log"
+  if [ "$NO_UPLOAD_MODE" = "1" ] && grep -qi 'upload succeeded\|automatically uploads\|browser\.geekbench\.com/v[0-9]*/' "$run_log" 2>/dev/null; then
+    uploaded=1
+    log_fail "Geekbench run $i ran in tryout mode / uploaded its result despite --no-upload"
   fi
 
   # workloads -> file + console (lib helper, no awk here)
@@ -637,6 +818,45 @@ else
 fi
 
 # -----------------------------------------------------------------------------
+# LAVA metrics (send-metrics-to-lava.sh format: <case> <result> <value> <unit>)
+# averages over the parsed runs; scores are higher-is-better
+# -----------------------------------------------------------------------------
+gb_metric() {
+  [ -n "${2:-}" ] || return 0
+  printf '%s pass %s score\n' "$1" "$2" >>"$METRICS_FILE" 2>/dev/null || true
+}
+gb_metric geekbench-single-core-score "${avg_st:-}"
+gb_metric geekbench-single-core-integer-score "${avg_si:-}"
+gb_metric geekbench-single-core-fp-score "${avg_sf:-}"
+gb_metric geekbench-multi-core-score "${avg_mt:-}"
+gb_metric geekbench-multi-core-integer-score "${avg_mi:-}"
+gb_metric geekbench-multi-core-fp-score "${avg_mf:-}"
+
+if [ "${GB_PER_WORKLOAD:-1}" = "1" ] && [ -s "$WORKLOADS_CSV" ]; then
+  # rows: timestamp,test,iteration,core_mode,"workload",score,"throughput"
+  # -> geekbench-single-<workload>-score / geekbench-multi-<workload>-score
+  awk -F',' '
+    NR > 1 && $6 ~ /^[0-9]+$/ {
+      if ($4 == "Single-Core") m = "single"
+      else if ($4 == "Multi-Core") m = "multi"
+      else next
+      slug = tolower($5)
+      gsub(/[^a-z0-9]+/, "-", slug)
+      gsub(/^-+|-+$/, "", slug)
+      if (slug == "") next
+      k = "geekbench-" m "-" slug "-score"
+      if (!(k in n)) order[++cnt] = k
+      n[k]++
+      s[k] += $6
+    }
+    END { for (i = 1; i <= cnt; i++) { k = order[i]; printf "%s pass %.0f score\n", k, s[k] / n[k] } }
+  ' "$WORKLOADS_CSV" >>"$METRICS_FILE" 2>/dev/null || true
+fi
+if [ -s "$METRICS_FILE" ]; then
+  log_info "Geekbench metrics: $(wc -l <"$METRICS_FILE" | tr -d ' ') in $METRICS_FILE"
+fi
+
+# -----------------------------------------------------------------------------
 # PASS/FAIL
 # -----------------------------------------------------------------------------
 status="FAIL"
@@ -646,6 +866,10 @@ else
   if [ "$any_rc_fail" -eq 0 ]; then
     status="PASS"
   fi
+fi
+# a result that left the board is a policy failure, whatever the scores
+if [ "$uploaded" -eq 1 ]; then
+  status="FAIL"
 fi
 
 if [ "$status" = "PASS" ]; then

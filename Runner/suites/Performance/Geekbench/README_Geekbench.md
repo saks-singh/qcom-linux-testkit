@@ -5,6 +5,8 @@ This suite runs **Geekbench 6** on embedded Linux targets (Yocto / LE / Ubuntu v
 - **Per-iteration logs**
 - **CSV outputs** (readable summary + workloads, and optional “all metrics” long format)
 - **LAVA-friendly result** file (`Geekbench.res`) with PASS/FAIL/SKIP
+- **LAVA measurements** (`metrics.txt`): Single-Core / Multi-Core scores, their Integer / FP
+  sub-scores and every workload score
 
 It is designed to work inside the **qcom-linux-testkit** Runner layout and to be overridden from **LAVA YAML params** as well as **script CLI args**.
 
@@ -82,6 +84,23 @@ Geekbench is typically distributed as a standalone binary or a small directory. 
 2. `GEEKBENCH_BIN` (env)
 3. `geekbench_aarch64` (in `PATH`)
 4. `geekbench` (in `PATH`)
+5. download: `--url URL` / `GEEKBENCH_URL`
+
+**Download when the image does not ship it**
+
+If none of the above resolves and a URL is set, `run.sh` downloads the tarball (`curl`, or
+`wget`), extracts it into `--fetch-dir` (default `OUTDIR/geekbench-dist`), uses the
+`geekbench_aarch64` inside it and deletes the directory when it is done. The LAVA YAMLs default
+to the public Geekbench 6 Linux ARM build:
+
+```
+GEEKBENCH_URL: "https://cdn.geekbench.com/Geekbench-6.7.2-LinuxARMPreview.tar.gz"
+```
+
+The tarball is ~190 MB, so the board needs internet access (set `GEEKBENCH_URL: ""` to never
+download). Before downloading, a board clock still in 1970 is set from the server's `Date`
+header, so TLS can verify the certificate (the same fix CoremarkPro uses). Keep Geekbench 6:
+Geekbench 7 needs a Geekbench 7 license, and its scores are on a different scale.
 
 ---
 
@@ -96,18 +115,40 @@ Geekbench supports unlocking with:
 --unlock EMAIL KEY
 ```
 
-This runner supports unlocking via:
-- CLI:
-  ```sh
-  ./run.sh --unlock "user@example.com" "YOUR-KEY"
-  ```
-- or LAVA/YAML env vars:
-  - `GEEKBENCH_UNLOCK_EMAIL`
-  - `GEEKBENCH_UNLOCK_KEY`
+This runner reads the license from, in order:
+1. env vars `GEEKBENCH_UNLOCK_EMAIL` / `GEEKBENCH_UNLOCK_KEY` (the YAMLs set them from the
+   `UNLOCK_EMAIL` / `UNLOCK_KEY` params);
+2. a `KEY=value` file, `--secrets-file FILE` / `GEEKBENCH_SECRETS_FILE`. The default, `auto`, is
+   the LAVA job secrets file `/lava-<job id>/secrets`; `""` turns it off;
+3. CLI `--unlock EMAIL KEY` (visible in `ps`; avoid it).
+
+**In LAVA, use job secrets**, so the key never shows up in the test definition, the job's
+params or the log. Add them at the top level of the job:
+
+```yaml
+visibility: personal
+secrets:
+  GEEKBENCH_UNLOCK_EMAIL: "user@example.com"
+  GEEKBENCH_UNLOCK_KEY: "XXXXX-XXXXX-XXXXX-XXXXX-XXXXX"
+```
+
+LAVA writes them to `/lava-<job id>/secrets` on the board, which `run.sh` reads. A value can also
+be the name of a remote artifact token in the submitter's LAVA profile; LAVA then puts the token
+in place of the name when the job runs, and the job definition holds only the name. The
+`UNLOCK_EMAIL` / `UNLOCK_KEY` params still work, but they are stored in the job in clear text.
 
 **Notes**
-- Unlock is executed once before the benchmark loop (best-effort).
-- If unlock fails, the runner logs a warning and continues the benchmark.
+- Unlock runs once before the benchmark loop. The email and key are masked (`***`) in every log.
+- **Results are never uploaded** unless you pass `--upload` (`UPLOAD: "1"`): `--no-upload` is
+  always added. Without a license, Geekbench runs in tryout mode, and tryout mode uploads every
+  result to the Geekbench Browser. So, unless `--upload` is given, the suite reports **SKIP**
+  and does not run when:
+  - there is no license;
+  - the unlock fails (for example a Geekbench 5 or 7 key on Geekbench 6);
+  - `--help` does not list `--no-upload`, or still prints the tryout banner;
+  - `--upload` is in the raw `GEEKBENCH_ARGS` / `EXTRA_ARGS`.
+- If a run's output still shows an upload (a `browser.geekbench.com` result link, or
+  "Upload succeeded"), the suite reports **FAIL**.
 
 
 > **Pro-only options:** switches like `--export-license`, `--section`, `--workload-list`, `--single-core`, `--multi-core`, `--cpu-workers`, `--iterations`, and `--workload-gap` are accepted **only after a successful unlock**.  
@@ -129,7 +170,7 @@ Unlock first, then export. One convenient way (fast, no benchmark upload) is:
 
 ```sh
 ./run.sh --bin /var/Geekbench-6.1.0-LinuxARM \
-  --unlock "geekbench@your.com" "GHJEO-...-IGN8J" \
+  --unlock "user@example.com" "XXXXX-...-XXXXX" \
   --export-license "/var/tmp/geekbench_license" \
   --sysinfo --no-upload
 ```
@@ -148,6 +189,13 @@ Typical files:
 - `geekbench_summary.csv`
 - `geekbench_workloads.csv`
 - `geekbench_final_summary.txt`
+- `metrics.txt`: LAVA measurements, one `<name> pass <value> score` line each, the averages over
+  `--runs`. `Runner/utils/send-metrics-to-lava.sh` reports them:
+  - `geekbench-single-core-score`, `geekbench-multi-core-score` (the headline scores)
+  - `geekbench-{single,multi}-core-integer-score`, `geekbench-{single,multi}-core-fp-score`
+  - with `--per-workload 1` (default), `geekbench-single-<workload>-score` /
+    `geekbench-multi-<workload>-score`, `<workload>` being the name in lower case with `-`
+    between words (`geekbench-single-file-compression-score`, `geekbench-multi-html5-browser-score`, ...)
 - `Geekbench.res` (in the suite directory, unless overridden)
 
 ### CSV formats
@@ -185,19 +233,15 @@ cd Runner/suites/Performance/Geekbench/ || exit 1
 cat Geekbench.res
 ```
 
-To pin CPUs:
-```
-**Important:** `--export-license` takes a **directory path**, not your email/key.  
-Unlock first, then export. One convenient way (fast, no benchmark upload) is:
-
+With the license in the environment, downloading Geekbench when it is not installed:
 ```sh
-./run.sh --bin /var/Geekbench-6.1.0-LinuxARM \
-  --unlock "geekbench@qualcomm.com" "ONGAL-...-7Y6QI" \
-  --export-license "/var/tmp/geekbench_license" \
-  --sysinfo --no-upload
+export GEEKBENCH_UNLOCK_EMAIL="user@example.com" GEEKBENCH_UNLOCK_KEY="XXXXX-...-XXXXX"
+./run.sh --url https://cdn.geekbench.com/Geekbench-6.7.2-LinuxARMPreview.tar.gz
+cat Geekbench.res geekbench_out/metrics.txt
 ```
 
-sh
+To pin CPUs:
+```sh
 ./run.sh --core-list "0-3" --runs 3 --no-upload
 ```
 
@@ -353,7 +397,7 @@ Geekbench options via env vars:
 ### 3) Unlock once (recommended before using Pro-only options)
 ```sh
 ./run.sh --bin /var/Geekbench-6.1.0-LinuxARM \
-  --unlock "geekbench@qualcomm.com" "ONGAL-...-7Y6QI" \
+  --unlock "user@example.com" "XXXXX-...-XXXXX" \
   --no-upload --cpu
 ```
 
@@ -370,7 +414,7 @@ Geekbench options via env vars:
 ### 6) Export a standalone license file (requires unlock)
 ```sh
 ./run.sh --bin /var/Geekbench-6.1.0-LinuxARM \
-  --unlock "geekbench@qualcomm.com" "ONGAL-...-7Y6QI" \
+  --unlock "user@example.com" "XXXXX-...-XXXXX" \
   --export-license "/var/tmp/geekbench_license" \
   --sysinfo --no-upload
 ```
