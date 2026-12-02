@@ -420,13 +420,32 @@ log_info " Resolved : $GB_REAL_BIN"
 if [ -z "${UNLOCK_EMAIL:-}" ] || [ -z "${UNLOCK_KEY:-}" ]; then
   sf=$GB_SECRETS_FILE
   if [ "$sf" = "auto" ]; then
-    lava_dir="$(find /lava-* -maxdepth 0 -type d 2>/dev/null | grep -E '^/lava-[0-9]+$' | sort | tail -n 1)"
+    # LAVA writes the job's secrets: block to /lava-<id>/secrets. On OSTree
+    # images /lava-<id> is a symlink to /sysroot/lava-<id>, so do not use
+    # "find -type d" (it skips symlinks). Take the job dir from where this
+    # test runs; fall back to any /lava-<id> or /sysroot/lava-<id> that has
+    # a secrets file ([ -r ] follows symlinks).
+    lava_dir=""
+    for p in "$PWD" "$SCRIPT_DIR"; do
+      d=$(printf '%s\n' "$p" | sed -n 's#^\(.*/lava-[0-9][0-9]*\)\(/.*\)\{0,1\}$#\1#p')
+      if [ -n "$d" ] && [ -r "$d/secrets" ]; then
+        lava_dir=$d
+        break
+      fi
+    done
+    if [ -z "$lava_dir" ]; then
+      for d in /lava-[0-9]* /sysroot/lava-[0-9]*; do
+        [ -r "$d/secrets" ] && lava_dir=$d
+      done
+    fi
     sf="${lava_dir:+$lava_dir/secrets}"
   fi
   if [ -n "$sf" ] && [ -r "$sf" ]; then
     [ -n "${UNLOCK_EMAIL:-}" ] || UNLOCK_EMAIL=$(gb_secret GEEKBENCH_UNLOCK_EMAIL "$sf")
     [ -n "${UNLOCK_KEY:-}" ] || UNLOCK_KEY=$(gb_secret GEEKBENCH_UNLOCK_KEY "$sf")
     log_info "Geekbench: license from $sf: $([ -n "$UNLOCK_EMAIL" ] && [ -n "$UNLOCK_KEY" ] && echo found || echo 'not set')"
+  else
+    log_info "Geekbench: no secrets file found (SECRETS_FILE=$GB_SECRETS_FILE, PWD=$PWD)"
   fi
 fi
 
