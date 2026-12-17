@@ -26,27 +26,48 @@ cd /tmp/Runner/suites/Performance/Memory_Map
 
 A normal run prints progress messages while collection is happening, dumps selected debug summaries to stdout, and ends with a compact memory component table plus PASS/FAIL status.
 
-Example final stdout table:
+The table's first five rows are the memory map of the Qualcomm Linux performance dashboard ("Measure memory map", <https://dragonwingdocs.qualcomm.com/System/Performance/performance-dashboards#measure-memory-map>), computed the same way from `/proc/meminfo`, `/proc/iomem` and `/proc/vmstat`. The rows below them are the inputs and extra counters.
+
+Example final stdout table (IQ-9075; the meminfo values are from a real run, the System RAM value is illustrative):
 
 ```text
 ------------------------------------------------------------
-Mem Component (in MB)                Qualcomm Technologies, Inc. Robotics RB3gen2
+Mem Component (in MB)                Qualcomm Technologies, Inc. Lemans IQ 9075 EVK
 ------------------------------------------------------------
-NHLOS                                593.96
-Kernel Static                        214.01
-Apps + Framework                     776.95
-Free Mem                             4559.09
+Total RAM                            36864.00
+Non-Linux                            2219.00
+Kernel static                        759.40
+Application + framework              1107.69
+Free memory                          32777.91
 ------------------------------------------------------------
-MemTotal                             5336.04
-System RAM                           5550.04
-Slab                                 131.32
-PageTables                           7.82
-KernelStack                          6.15
-VmallocUsed                          51.35
+Total Linux (iomem System RAM)       34645.00
+MemTotal                             33885.60
+MemFree                              32253.04
+Cached                               533.09
+Shmem                                33.72
+Buffers                              25.50
+ION cache (vmstat nr_ion_heap_pool)  0.00
+------------------------------------------------------------
+Slab                                 155.18
+PageTables                           8.63
+KernelStack                          8.18
+VmallocUsed                          183.52
 CMA Used                             0.00
 Swap Used                            0.00
 ------------------------------------------------------------
 ```
+
+The same five fields are written to `logs_Memory_Map/metrics.txt` and reported to LAVA as measurements (MB) by `send-metrics-to-lava.sh`:
+
+```text
+memory-map-total-ram pass 36864.00 MB
+memory-map-non-linux pass 2219.00 MB
+memory-map-kernel-static pass 759.40 MB
+memory-map-apps-framework pass 1107.69 MB
+memory-map-free-memory pass 32777.91 MB
+```
+
+A field that cannot be computed (for example `/proc/iomem` is unreadable without root) is reported as `fail` with no measurement.
 
 Generated artifacts are stored under:
 
@@ -75,9 +96,9 @@ The current `run.sh` flow performs the following high-level steps:
 5. Builds `memory_summary.txt` from `/proc/meminfo`.
 6. Scans `/proc/*/smaps_rollup` for process memory accounting.
 7. Generates summaries for reserved memory, DMA-BUF, zram, and KGSL.
-8. Writes `memory_component_summary.txt`.
-9. Prints selected artifacts and the final memory component summary to stdout.
-10. Emits PASS/FAIL result.
+8. Writes `memory_component_summary.txt`, `memory_map_fields.txt` and `metrics.txt`.
+9. Prints the memory map metrics, selected artifacts and the final memory component summary to stdout.
+10. Emits PASS/FAIL result; under LAVA the yaml also sends `metrics.txt` as measurements.
 
 The progress messages are intentionally printed before slower steps, especially the process memory scan, so users can see that the test is still active.
 
@@ -210,18 +231,44 @@ This is the main human-readable report. It is also printed to stdout at the end 
 
 It contains:
 
-- NHLOS
-- Kernel Static
-- Apps + Framework
-- Free Mem
-- MemTotal
-- System RAM
+- Total RAM
+- Non-Linux
+- Kernel static
+- Application + framework
+- Free memory
+- Total Linux (iomem System RAM)
+- MemTotal, MemFree, Cached, Shmem, Buffers, ION cache (the Free memory inputs)
 - Slab
 - PageTables
 - KernelStack
 - VmallocUsed
 - CMA Used
 - Swap Used
+
+### `memory_map_fields.txt`
+
+The memory map inputs and results in kB, plus the formula of each field, so a value can be checked by hand:
+
+```text
+total_ram_kb=37748736
+total_linux_kb=35476480
+memtotal_kb=34698856
+memfree_kb=33027116
+cached_kb=545884
+shmem_kb=34528
+buffers_kb=26108
+ion_cache_kb=0
+non_linux_kb=2272256
+kernel_static_kb=777624
+free_memory_kb=33564580
+apps_framework_kb=1134276
+formula_total_ram=MemTotal rounded up to the installed DRAM size (TOTAL_RAM_MB overrides)
+...
+```
+
+### `metrics.txt`
+
+The five memory map fields in MB, one `<testcase> pass <MB> MB` line each (see Quick start).
 
 ### `memory_summary.txt`
 
@@ -256,15 +303,41 @@ memory_component_summary  848  ./logs_Memory_Map/memory_component_summary.txt
 
 ## Memory formulas used in the report
 
+The five memory map fields follow the Qualcomm Linux performance dashboard, "Measure memory map" (<https://dragonwingdocs.qualcomm.com/System/Performance/performance-dashboards#measure-memory-map>): after boot, collect `cat /proc/meminfo`, `cat /proc/iomem` and `cat /proc/vmstat`, and derive:
+
+| Field | Formula | Source |
+|---|---|---|
+| Total RAM | installed DRAM size | `/proc/meminfo` MemTotal, rounded up to the DRAM size |
+| Non-Linux | Total RAM - Total Linux | `/proc/iomem` System RAM |
+| Kernel static | Total Linux - MemTotal | `/proc/iomem`, `/proc/meminfo` |
+| Application + framework | MemTotal - Free memory | `/proc/meminfo` |
+| Free memory | MemFree + (Cached - Shmem) + Buffers + ION cache | `/proc/meminfo`, `/proc/vmstat` |
+
 All final report values are printed in MB. Raw Linux counters are normally collected in kB and converted as:
 
 ```text
 MB = kB / 1024
 ```
 
-### 1. Total Linux memory, shown as `System RAM`
+### 1. Total RAM
 
-`System RAM` is calculated from `/proc/iomem` by summing every address range named `System RAM`.
+The installed DRAM size (`grep -i MemTotal /proc/meminfo` shows the Linux-visible part of it). The test rounds MemTotal up to the next standard DRAM size:
+
+```text
+512 1024 1536 2048 3072 4096 6144 8192 12288 16384 24576 32768 36864 49152 65536 MB
+```
+
+For example MemTotal 33885.60 MB on IQ-9075 gives Total RAM = 36864 MB, and 5336.04 MB on RB3gen2 gives 6144 MB. For a board whose DRAM size is not in the list, set it explicitly:
+
+```sh
+TOTAL_RAM_MB=36864 ./run.sh
+```
+
+(`TOTAL_RAM_MB` is also a parameter of `Memory_Map.yaml`.)
+
+### 2. Total Linux, shown as `Total Linux (iomem System RAM)`
+
+The memory Linux owns: the `System RAM` ranges of `/proc/iomem` (`cat /proc/iomem | grep System`), summed. Overlapping or duplicate ranges are merged first; nested lines such as `Kernel code` are not counted.
 
 Formula per range:
 
@@ -273,113 +346,71 @@ range_size_bytes = end_address - start_address + 1
 range_size_kB    = range_size_bytes / 1024
 ```
 
-Total:
-
-```text
-System RAM = sum(all /proc/iomem "System RAM" ranges)
-```
-
 Example:
 
 ```text
 83600000-839fffff : System RAM
-```
-
-```text
 0x839fffff - 0x83600000 + 1 = 4194304 bytes = 4096 kB = 4 MB
 ```
 
-### 2. Installed Total RAM
+`/proc/iomem` shows real addresses only to root; as non-root the ranges read as zero, and Non-Linux and Kernel static cannot be computed.
 
-For the NHLOS calculation, the test resolves installed RAM by rounding the observed Linux memory up to a standard DRAM bucket. This is needed because Linux-visible memory is lower than the physical installed DRAM.
-
-For example, when the platform has approximately 6 GB installed RAM:
+### 3. Non-Linux
 
 ```text
-Installed Total RAM = 6144 MB
+Non-Linux = Total RAM - Total Linux
 ```
 
-The installed total may differ by platform and memory configuration.
-
-### 3. NHLOS / Non-Linux memory
-
-NHLOS is calculated using the documented memory-map method:
+The DRAM that is not given to Linux: firmware, modem/DSP and other carve-outs. Example (IQ-9075):
 
 ```text
-NHLOS = Installed Total RAM - System RAM
+Non-Linux = 36864.00 - 34645.00 = 2219.00 MB
 ```
 
-Where:
+It can vary between builds because the System RAM ranges in `/proc/iomem` change with DTB, kernel, firmware, bootloader or memory reservation changes. `nhlos_source.txt` records the inputs.
 
-- `Installed Total RAM` is the physical DRAM size used for the platform.
-- `System RAM` is the total Linux memory from `/proc/iomem`.
-
-Example from the current run:
+### 4. Kernel static
 
 ```text
-Installed Total RAM = 6144.00 MB
-System RAM          = 5550.04 MB
-NHLOS               = 6144.00 - 5550.04 = 593.96 MB
+Kernel static = Total Linux - MemTotal
 ```
 
-NHLOS can vary between builds because the Linux System RAM ranges in `/proc/iomem` can change with DTB, kernel, firmware, bootloader, or memory reservation changes.
-
-### 4. Kernel Static
-
-Kernel Static is calculated using:
+Memory Linux owns but does not hand to the page allocator (kernel image, memblock reservations, struct pages). Example:
 
 ```text
-Kernel Static = System RAM - MemTotal
+Kernel static = 34645.00 - 33885.60 = 759.40 MB
 ```
 
-Where:
-
-- `System RAM` comes from `/proc/iomem`.
-- `MemTotal` comes from `/proc/meminfo`.
-
-Example from the current run:
+### 5. Free memory
 
 ```text
-System RAM = 5550.04 MB
-MemTotal   = 5336.04 MB
-Kernel Static = 5550.04 - 5336.04 = 214.00 MB
+Free memory = MemFree + (Cached - Shmem) + Buffers + ION cache
 ```
 
-This represents memory visible to Linux as System RAM but not available as normal allocatable memory in `MemTotal`.
+- `MemFree`, `Cached`, `Shmem`, `Buffers` come from `/proc/meminfo`. `Cached - Shmem` is the page cache that can be dropped (shmem/tmpfs pages are not).
+- `ION cache` is the memory held in the ION heap page pools, `nr_ion_heap_pool` in `/proc/vmstat` (pages × page size). Kernels without ION, such as upstream kernels with DMA-BUF heaps, have no such counter, and it is 0.
 
-### 5. Apps + Framework
-
-Apps + Framework is calculated as the approximate used Linux memory:
+Example (IQ-9075):
 
 ```text
-Apps + Framework = MemTotal - MemAvailable
+Free memory = 32253.04 + (533.09 - 33.72) + 25.50 + 0 = 32777.91 MB
 ```
 
-The same value is written in `memory_summary.txt` as:
+Higher free memory is better.
+
+### 6. Application + framework
 
 ```text
-UsedApprox_kB = MemTotal_kB - MemAvailable_kB
+Application + framework = MemTotal - Free memory
 ```
 
 Example:
 
 ```text
-MemTotal     = 5336.04 MB
-MemAvailable = 4559.09 MB
-Apps + Framework = 776.95 MB
+Application + framework = 33885.60 - 32777.91 = 1107.69 MB
 ```
 
-This is a practical after-boot used-memory value. It includes userspace and framework memory plus other used Linux memory that is not currently available.
-
-### 6. Free Mem
-
-Free Mem uses `MemAvailable` rather than `MemFree`:
-
-```text
-Free Mem = MemAvailable
-```
-
-`MemAvailable` is preferred because it estimates memory available for new workloads without swapping, including reclaimable cache.
+`MemAvailable` is not used: it is the kernel's own estimate and differs from the dashboard's Free memory. It stays in `memory_summary.txt` (with `UsedApprox_kB = MemTotal - MemAvailable`) for reference.
 
 ### 7. Slab
 
@@ -421,24 +452,24 @@ Swap Used = SwapTotal - SwapFree
 
 ---
 
-## Why NHLOS may not match older internal snapshots
+## Why Non-Linux may not match older internal snapshots
 
-NHLOS is calculated from the live board memory map. If `/proc/iomem` changes, NHLOS changes.
+Non-Linux is calculated from the live board memory map. If `/proc/iomem` changes, Non-Linux changes.
 
 For example:
 
 ```text
-NHLOS = Installed Total RAM - System RAM
+Non-Linux = Total RAM - Total Linux
 ```
 
-If installed RAM is 6144 MB:
+If Total RAM is 6144 MB:
 
 ```text
-System RAM = 5550.04 MB  -> NHLOS = 593.96 MB
-System RAM = 5520.12 MB  -> NHLOS = 623.88 MB
+Total Linux = 5550.04 MB  -> Non-Linux = 593.96 MB
+Total Linux = 5520.12 MB  -> Non-Linux = 623.88 MB
 ```
 
-So a difference of about 30 MB in `/proc/iomem` System RAM directly creates a 30 MB difference in NHLOS.
+So a difference of about 30 MB in `/proc/iomem` System RAM directly creates a 30 MB difference in Non-Linux (and the opposite one in Kernel static).
 
 Common causes:
 
@@ -461,24 +492,26 @@ cat logs_Memory_Map/memory_component_summary.txt
 
 ## Debugging guide
 
-### NHLOS looks different from expected
+### Non-Linux looks different from expected
 
 Check:
 
 ```sh
 grep "System RAM" logs_Memory_Map/iomem.txt
-cat logs_Memory_Map/memory_component_summary.txt
+cat logs_Memory_Map/memory_map_fields.txt
 ```
 
 Then calculate manually:
 
 ```text
-NHLOS = Installed Total RAM - summed System RAM from /proc/iomem
+Non-Linux = Total RAM - summed System RAM from /proc/iomem
 ```
 
-### Kernel Static is zero or wrong
+If Total RAM itself is wrong (the board's DRAM size is not in the round-up list), set `TOTAL_RAM_MB`.
 
-Kernel Static depends on `/proc/iomem` parsing. If `System RAM` is `0.00`, inspect:
+### Kernel static is zero or wrong
+
+Kernel static depends on `/proc/iomem` parsing. If `Total Linux` is `unknown` or `0.00`, inspect:
 
 ```sh
 cat logs_Memory_Map/iomem.txt
@@ -488,20 +521,29 @@ grep "System RAM" logs_Memory_Map/iomem.txt
 Expected formula:
 
 ```text
-Kernel Static = System RAM - MemTotal
+Kernel static = Total Linux - MemTotal
 ```
 
-If `/proc/iomem` is missing, hidden, unreadable, or format-changed, Kernel Static cannot be calculated correctly.
+If `/proc/iomem` is missing, hidden (non-root), unreadable, or format-changed, Kernel static cannot be calculated correctly.
 
-### Apps + Framework is higher than top process sum
+### Application + framework is higher than top process sum
 
 This is expected. The final report uses:
 
 ```text
-Apps + Framework = MemTotal - MemAvailable
+Application + framework = MemTotal - Free memory
+Free memory             = MemFree + (Cached - Shmem) + Buffers + ION cache
 ```
 
-The top process list is only a debug view of process PSS and does not necessarily equal the full used-memory approximation.
+so it also counts slab, page tables, kernel stacks, vmalloc, shmem and driver allocations. The top process list is only a debug view of process PSS.
+
+### ION cache is 0
+
+Expected on kernels without ION (no `nr_ion_heap_pool` in `/proc/vmstat`). Check:
+
+```sh
+grep -i ion logs_Memory_Map/vmstat.txt
+```
 
 ### DMA-BUF summary is empty
 
@@ -553,6 +595,9 @@ Examples of optional artifacts:
 For automation systems, the most useful outputs are:
 
 ```text
+LAVA measurements memory-map-total-ram, -non-linux, -kernel-static, -apps-framework, -free-memory (MB)
+logs_Memory_Map/metrics.txt
+logs_Memory_Map/memory_map_fields.txt
 stdout final memory component summary
 logs_Memory_Map/memory_component_summary.txt
 logs_Memory_Map/memory_summary.txt
@@ -564,7 +609,7 @@ logs_Memory_Map/iomem.txt
 Recommended parsing target:
 
 ```sh
-cat logs_Memory_Map/memory_component_summary.txt
+cat logs_Memory_Map/metrics.txt
 ```
 
 Recommended debug bundle:
@@ -581,7 +626,8 @@ tar czf Memory_Map_logs.tgz logs_Memory_Map
 - This test does not require `procrank` or `dmabuf_dump`.
 - Per-process memory uses `/proc/*/smaps_rollup`; if access is restricted, process accounting may be partial.
 - DMA-BUF, KGSL, ION, and memblock details depend on debugfs/sysfs availability.
-- NHLOS is calculated from the current live memory map, so values can differ between builds and DTBs.
+- Non-Linux and Kernel static are calculated from the current live memory map, so values can differ between builds and DTBs; they need root to read `/proc/iomem`.
+- Total RAM is MemTotal rounded up to a standard DRAM size unless `TOTAL_RAM_MB` is set.
 - The final report is intended for after-boot snapshot comparison, not continuous memory leak tracking.
 
 ---
@@ -607,7 +653,7 @@ diff -u \
   logs_Memory_Map_candidate/memory_component_summary.txt
 ```
 
-Compare raw memory maps if NHLOS or Kernel Static changed:
+Compare raw memory maps if Non-Linux or Kernel static changed:
 
 ```sh
 diff -u \
@@ -615,7 +661,7 @@ diff -u \
   logs_Memory_Map_candidate/iomem.txt
 ```
 
-Compare process memory if Apps + Framework changed:
+Compare process memory if Application + framework changed:
 
 ```sh
 diff -u \
@@ -627,13 +673,14 @@ diff -u \
 
 ## Summary
 
-`Memory_Map` provides a lightweight target-side memory report for Qualcomm Linux platforms. It collects raw evidence, prints a concise debug-friendly stdout report, and uses documented memory formulas:
+`Memory_Map` provides a lightweight target-side memory report for Qualcomm Linux platforms. It collects raw evidence, prints a concise debug-friendly stdout report, and computes the dashboard's memory map:
 
 ```text
-NHLOS          = Installed Total RAM - System RAM from /proc/iomem
-Kernel Static  = System RAM from /proc/iomem - MemTotal from /proc/meminfo
-Apps+Framework = MemTotal - MemAvailable
-Free Mem       = MemAvailable
+Total RAM               = installed DRAM (MemTotal rounded up, or TOTAL_RAM_MB)
+Non-Linux               = Total RAM - Total Linux (System RAM from /proc/iomem)
+Kernel static           = Total Linux - MemTotal from /proc/meminfo
+Application + framework = MemTotal - Free memory
+Free memory             = MemFree + (Cached - Shmem) + Buffers + ION cache (/proc/vmstat)
 ```
 
 These formulas make the report easy to validate from the generated logs and easy to compare across builds.

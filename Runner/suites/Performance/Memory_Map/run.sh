@@ -34,6 +34,15 @@ Environment:
   TOP_PROCESS_COUNT Number of top PSS processes to print
   MOUNT_DEBUGFS 1 to mount debugfs if possible, 0 to skip
   VERBOSE 1 to print extra debug summaries
+  TOTAL_RAM_MB Installed DRAM in MB for the memory map "Total RAM" (e.g. 36864);
+               empty: MemTotal rounded up to the next DRAM size
+
+Memory map (MB, written to OUT_DIR/metrics.txt):
+  Total RAM               installed DRAM
+  Non-Linux               Total RAM - Total Linux (/proc/iomem System RAM)
+  Kernel static           Total Linux - MemTotal
+  Application + framework MemTotal - Free memory
+  Free memory             MemFree + (Cached - Shmem) + Buffers + ION cache (/proc/vmstat)
 EOF
 }
 
@@ -153,6 +162,16 @@ case "$TOP_PROCESS_COUNT" in
     TOP_PROCESS_COUNT=20
     ;;
 esac
+
+case "${TOTAL_RAM_MB:-}" in
+  '')
+    ;;
+  *[!0-9]*|0*)
+    log_warn "Invalid TOTAL_RAM_MB='$TOTAL_RAM_MB'; using MemTotal rounded up"
+    TOTAL_RAM_MB=""
+    ;;
+esac
+export TOTAL_RAM_MB
 
 case "$MOUNT_DEBUGFS" in
   0|1)

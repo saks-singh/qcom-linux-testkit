@@ -4737,8 +4737,19 @@ perf_mem_nhlos_kb_from_iomem_patterns() {
   ' "$iomem_file" 2>/dev/null
 }
 
+# perf_mem_roundup_installed_kb MEMTOTAL_KB: the "Total RAM size" of the memory map, the
+# installed DRAM, MemTotal rounded up to a DRAM size (36864 = 36 GB on IQ-9075). TOTAL_RAM_MB
+# (a number) overrides it for a board whose DRAM size is not in the list.
 perf_mem_roundup_installed_kb() {
   memtotal_kb="$1"
+
+  case "${TOTAL_RAM_MB:-}" in
+    ''|*[!0-9]*|0*) ;;
+    *)
+      printf '%s\n' "$((TOTAL_RAM_MB * 1024))"
+      return 0
+      ;;
+  esac
 
   case "$memtotal_kb" in
     ''|*[!0-9.]*)
@@ -4749,10 +4760,10 @@ perf_mem_roundup_installed_kb() {
 
   awk -v kb="$memtotal_kb" '
     BEGIN {
-      split("512 1024 1536 2048 3072 4096 6144 8192 12288 16384 24576 32768 49152 65536", sizes, " ")
+      n = split("512 1024 1536 2048 3072 4096 6144 8192 12288 16384 24576 32768 36864 49152 65536", sizes, " ")
       mb = kb / 1024
 
-      for (i = 1; i <= length(sizes); i++) {
+      for (i = 1; i <= n; i++) {
         if (mb <= sizes[i]) {
           printf "%.0f\n", sizes[i] * 1024
           exit
@@ -5351,7 +5362,7 @@ perf_mem_resolve_nhlos_kb() {
   else
     nhlos_kb=""
     source="unavailable_iomem_system_ram"
-    log_warn "Unable to calculate NHLOS: /proc/iomem System RAM is missing/restricted. Run as root."
+    log_warn "Unable to calculate Non-Linux: /proc/iomem System RAM is missing/restricted. Run as root." >&2
   fi
  
   {
@@ -5366,17 +5377,53 @@ perf_mem_resolve_nhlos_kb() {
   printf '%s\n' "$nhlos_kb"
 }
 
+# perf_mem_ion_cache_kb VMSTAT_FILE: the "ION cache" of the memory map's Free memory, the pages
+# held in the ION heap pools, nr_ion_heap_pool in /proc/vmstat (pages; printed in kB). Kernels
+# without ION (upstream, DMA-BUF heaps) have no such line: 0.
+perf_mem_ion_cache_kb() {
+  vmstat_file="$1"
+  page_kb=4
+
+  if command -v getconf >/dev/null 2>&1; then
+    page_bytes="$(getconf PAGESIZE 2>/dev/null)"
+    case "$page_bytes" in
+      ''|*[!0-9]*) ;;
+      *) [ "$page_bytes" -ge 1024 ] && page_kb=$((page_bytes / 1024)) ;;
+    esac
+  fi
+
+  awk -v page_kb="$page_kb" '
+    $1 == "nr_ion_heap_pool" && $2 ~ /^[0-9]+$/ { kb += $2 * page_kb }
+    END { printf "%.0f\n", kb }
+  ' "$vmstat_file" 2>/dev/null || printf '0\n'
+}
+
+# perf_mem_write_component_summary OUT_DIR: the memory map (Qualcomm Linux performance dashboard,
+# "Measure memory map"), from /proc/meminfo, /proc/iomem and /proc/vmstat:
+#   Total RAM               = installed DRAM (MemTotal rounded up to a DRAM size)
+#   Non-Linux               = Total RAM - Total Linux (System RAM ranges of /proc/iomem)
+#   Kernel static           = Total Linux - MemTotal
+#   Application + framework = MemTotal - Free memory
+#   Free memory             = MemFree + (Cached - Shmem) + Buffers + ION cache (/proc/vmstat)
+# Writes memory_component_summary.txt, memory_map_fields.txt (the inputs and the formulas) and
+# metrics.txt (the five fields in MB, for send-metrics-to-lava.sh).
 perf_mem_write_component_summary() {
   out_dir="$1"
 
   summary_file="$out_dir/memory_component_summary.txt"
+  fields_file="$out_dir/memory_map_fields.txt"
+  metrics_file="$out_dir/metrics.txt"
   machine="$(perf_mem_get_machine_name)"
 
   mem_summary="$out_dir/memory_summary.txt"
   iomem_file="$out_dir/iomem.txt"
 
   memtotal_kb="$(perf_mem_read_summary_kb "$mem_summary" "MemTotal_kB")"
-  memavailable_kb="$(perf_mem_read_summary_kb "$mem_summary" "MemAvailable_kB")"
+  memfree_kb="$(perf_mem_read_summary_kb "$mem_summary" "MemFree_kB")"
+  cached_kb="$(perf_mem_read_summary_kb "$mem_summary" "Cached_kB")"
+  shmem_kb="$(perf_mem_read_summary_kb "$mem_summary" "Shmem_kB")"
+  buffers_kb="$(perf_mem_read_summary_kb "$mem_summary" "Buffers_kB")"
+  ion_cache_kb="$(perf_mem_ion_cache_kb "$out_dir/vmstat.txt")"
   slab_kb="$(perf_mem_read_summary_kb "$mem_summary" "Slab_kB")"
   pagetables_kb="$(perf_mem_read_summary_kb "$mem_summary" "PageTables_kB")"
   kernelstack_kb="$(perf_mem_read_summary_kb "$mem_summary" "KernelStack_kB")"
@@ -5384,17 +5431,14 @@ perf_mem_write_component_summary() {
   cmaused_kb="$(perf_mem_read_summary_kb "$mem_summary" "CmaUsed_kB")"
   swapused_kb="$(perf_mem_read_summary_kb "$mem_summary" "SwapUsed_kB")"
 
+  # Total Linux: the System RAM ranges of /proc/iomem (cat /proc/iomem | grep System)
   systemram_kb="$(perf_mem_system_ram_kb_from_iomem "$iomem_file")"
+  # Non-Linux = Total RAM - Total Linux (perf_mem_resolve_nhlos_kb also writes nhlos_source.txt)
   nhlos_kb="$(perf_mem_resolve_nhlos_kb "$out_dir" "$memtotal_kb")"
+  total_ram_kb="$(sed -n 's/^installed_total_ram_kb=//p' "$out_dir/nhlos_source.txt" 2>/dev/null | head -n 1)"
+  case "$total_ram_kb" in ''|*[!0-9]*) total_ram_kb="" ;; esac
 
-  total_physical_kb=""
-  if [ -f "$out_dir/nhlos_source.txt" ]; then
-    total_physical_kb="$(
-      sed -n 's/^total_physical_kb=//p' "$out_dir/nhlos_source.txt" 2>/dev/null \
-        | head -n 1
-    )"
-  fi
-
+  # Kernel static = Total Linux - MemTotal
   if [ -n "$systemram_kb" ] && [ -n "$memtotal_kb" ]; then
     kernel_static_kb="$(
       awk -v linux="$systemram_kb" -v memtotal="$memtotal_kb" '
@@ -5407,12 +5451,25 @@ perf_mem_write_component_summary() {
     )"
   else
     kernel_static_kb=""
-    log_warn "Unable to calculate Kernel Static: /proc/iomem System RAM is missing/restricted. Run as root."
+    log_warn "Unable to calculate Kernel static: /proc/iomem System RAM is missing/restricted. Run as root." >&2
   fi
 
-  if [ -n "$memtotal_kb" ] && [ -n "$memavailable_kb" ]; then
+  # Free memory = MemFree + (Cached - Shmem) + Buffers + ION cache
+  if [ -n "$memfree_kb" ] && [ -n "$cached_kb" ] && [ -n "$shmem_kb" ] && [ -n "$buffers_kb" ]; then
+    free_kb="$(
+      awk -v f="$memfree_kb" -v c="$cached_kb" -v s="$shmem_kb" -v b="$buffers_kb" -v i="${ion_cache_kb:-0}" '
+        BEGIN { printf "%.0f\n", f + (c - s) + b + i }
+      '
+    )"
+  else
+    free_kb=""
+    log_warn "Unable to calculate Free memory: MemFree/Cached/Shmem/Buffers missing from /proc/meminfo" >&2
+  fi
+
+  # Application + framework = MemTotal - Free memory
+  if [ -n "$memtotal_kb" ] && [ -n "$free_kb" ]; then
     apps_framework_kb="$(
-      awk -v memtotal="$memtotal_kb" -v free="$memavailable_kb" '
+      awk -v memtotal="$memtotal_kb" -v free="$free_kb" '
         BEGIN {
           v = memtotal - free
           if (v < 0) v = 0
@@ -5429,19 +5486,21 @@ perf_mem_write_component_summary() {
     printf '%-36s %s\n' "Mem Component (in MB)" "$machine"
     printf '%s\n' "------------------------------------------------------------"
 
-    printf '%-36s %s\n' "NHLOS" "$(perf_mem_kb_to_mb "$nhlos_kb")"
-    printf '%-36s %s\n' "Kernel Static" "$(perf_mem_kb_to_mb "$kernel_static_kb")"
-    printf '%-36s %s\n' "Apps + Framework" "$(perf_mem_kb_to_mb "$apps_framework_kb")"
-    printf '%-36s %s\n' "Free Mem" "$(perf_mem_kb_to_mb "$memavailable_kb")"
+    printf '%-36s %s\n' "Total RAM" "$(perf_mem_kb_to_mb "$total_ram_kb")"
+    printf '%-36s %s\n' "Non-Linux" "$(perf_mem_kb_to_mb "$nhlos_kb")"
+    printf '%-36s %s\n' "Kernel static" "$(perf_mem_kb_to_mb "$kernel_static_kb")"
+    printf '%-36s %s\n' "Application + framework" "$(perf_mem_kb_to_mb "$apps_framework_kb")"
+    printf '%-36s %s\n' "Free memory" "$(perf_mem_kb_to_mb "$free_kb")"
 
     printf '%s\n' "------------------------------------------------------------"
+    printf '%-36s %s\n' "Total Linux (iomem System RAM)" "$(perf_mem_kb_to_mb "$systemram_kb")"
     printf '%-36s %s\n' "MemTotal" "$(perf_mem_kb_to_mb "$memtotal_kb")"
-    printf '%-36s %s\n' "System RAM" "$(perf_mem_kb_to_mb "$systemram_kb")"
-
-    if [ -n "$total_physical_kb" ] && [ "$total_physical_kb" != "unknown" ]; then
-      printf '%-36s %s\n' "Total Physical" "$(perf_mem_kb_to_mb "$total_physical_kb")"
-    fi
-
+    printf '%-36s %s\n' "MemFree" "$(perf_mem_kb_to_mb "$memfree_kb")"
+    printf '%-36s %s\n' "Cached" "$(perf_mem_kb_to_mb "$cached_kb")"
+    printf '%-36s %s\n' "Shmem" "$(perf_mem_kb_to_mb "$shmem_kb")"
+    printf '%-36s %s\n' "Buffers" "$(perf_mem_kb_to_mb "$buffers_kb")"
+    printf '%-36s %s\n' "ION cache (vmstat nr_ion_heap_pool)" "$(perf_mem_kb_to_mb "$ion_cache_kb")"
+    printf '%s\n' "------------------------------------------------------------"
     printf '%-36s %s\n' "Slab" "$(perf_mem_kb_to_mb "$slab_kb")"
     printf '%-36s %s\n' "PageTables" "$(perf_mem_kb_to_mb "$pagetables_kb")"
     printf '%-36s %s\n' "KernelStack" "$(perf_mem_kb_to_mb "$kernelstack_kb")"
@@ -5450,6 +5509,39 @@ perf_mem_write_component_summary() {
     printf '%-36s %s\n' "Swap Used" "$(perf_mem_kb_to_mb "$swapused_kb")"
     printf '%s\n' "------------------------------------------------------------"
   } >"$summary_file"
+
+  {
+    echo "total_ram_kb=${total_ram_kb:-unknown}"
+    echo "total_linux_kb=${systemram_kb:-unknown}"
+    echo "memtotal_kb=${memtotal_kb:-unknown}"
+    echo "memfree_kb=${memfree_kb:-unknown}"
+    echo "cached_kb=${cached_kb:-unknown}"
+    echo "shmem_kb=${shmem_kb:-unknown}"
+    echo "buffers_kb=${buffers_kb:-unknown}"
+    echo "ion_cache_kb=${ion_cache_kb:-0}"
+    echo "non_linux_kb=${nhlos_kb:-unknown}"
+    echo "kernel_static_kb=${kernel_static_kb:-unknown}"
+    echo "free_memory_kb=${free_kb:-unknown}"
+    echo "apps_framework_kb=${apps_framework_kb:-unknown}"
+    echo "formula_total_ram=MemTotal rounded up to the installed DRAM size (TOTAL_RAM_MB overrides)"
+    echo "formula_non_linux=Total RAM - Total Linux (/proc/iomem System RAM)"
+    echo "formula_kernel_static=Total Linux - MemTotal"
+    echo "formula_apps_framework=MemTotal - Free memory"
+    echo "formula_free_memory=MemFree + (Cached - Shmem) + Buffers + ION cache (/proc/vmstat nr_ion_heap_pool)"
+  } >"$fields_file"
+
+  # LAVA measurements, MB: "<case> pass <value> MB", or "<case> fail" when it could not be computed
+  : >"$metrics_file"
+  for pair in "memory-map-total-ram:$total_ram_kb" "memory-map-non-linux:$nhlos_kb" \
+              "memory-map-kernel-static:$kernel_static_kb" \
+              "memory-map-apps-framework:$apps_framework_kb" "memory-map-free-memory:$free_kb"; do
+    name="${pair%%:*}"
+    kb="${pair#*:}"
+    case "$kb" in
+      ''|*[!0-9]*) echo "$name fail" >>"$metrics_file" ;;
+      *) echo "$name pass $(perf_mem_kb_to_mb "$kb") MB" >>"$metrics_file" ;;
+    esac
+  done
 
   printf '%s\n' "$summary_file"
 }
@@ -5642,6 +5734,12 @@ perf_mem_collect_all() {
   if [ -f "$out_dir/nhlos_source.txt" ]; then
     perf_mem_append_manifest "$out_dir" "nhlos_source" "$out_dir/nhlos_source.txt"
   fi
+
+  perf_mem_append_manifest "$out_dir" "memory_map_fields" "$out_dir/memory_map_fields.txt"
+  perf_mem_append_manifest "$out_dir" "metrics" "$out_dir/metrics.txt"
+
+  log_info "Memory map (MB):"
+  perf_mem_dump_console_file "memory map metrics" "$out_dir/metrics.txt" 20
 
   if [ -f "$out_dir/nhlos_iomem_reserved_regions_all.tsv" ]; then
     perf_mem_append_manifest "$out_dir" "nhlos_iomem_reserved_regions_all" "$out_dir/nhlos_iomem_reserved_regions_all.tsv"
