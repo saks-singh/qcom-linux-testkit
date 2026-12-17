@@ -5753,8 +5753,15 @@ perf_mem_collect_all() {
     perf_mem_append_manifest "$out_dir" "nhlos_reserved_memory_dt_non_reusable" "$out_dir/nhlos_reserved_memory_dt_non_reusable.tsv"
   fi
 
-  log_info "Collected memory artifacts:"
-  perf_mem_dump_console_file "manifest" "$out_dir/manifest.tsv" 80
+  if [ ! -s "$out_dir/meminfo.txt" ]; then
+    log_fail "Failed to collect /proc/meminfo"
+    return 1
+  fi
+
+  # The report goes out before the debug dumps: a serial console can drop the tail of a long
+  # burst of output (seen in LAVA on most boards), and then the table at the end was lost.
+  log_info "Final memory component summary"
+  perf_mem_print_component_summary "$out_dir"
 
   log_info "Memory summary:"
   perf_mem_dump_console_file "memory summary" "$out_dir/memory_summary.txt" 80
@@ -5766,6 +5773,9 @@ perf_mem_collect_all() {
   perf_mem_dump_console_file "dma-buf summary" "$out_dir/dmabuf_summary.txt" 80
 
   if [ "$verbose" -eq 1 ]; then
+    log_info "Collected memory artifacts:"
+    perf_mem_dump_console_file "manifest" "$out_dir/manifest.tsv" 80
+
     perf_mem_dump_console_file "reserved memory from DT" "$out_dir/reserved_memory_dt.tsv" 120
 
     if [ -f "$out_dir/nhlos_iomem_reserved_regions_all.tsv" ]; then
@@ -5787,14 +5797,6 @@ perf_mem_collect_all() {
     perf_mem_dump_console_file "zram summary" "$out_dir/zram_summary.tsv" 80
     perf_mem_dump_console_file "KGSL summary" "$out_dir/kgsl_summary.txt" 120
   fi
-
-  if [ ! -s "$out_dir/meminfo.txt" ]; then
-    log_fail "Failed to collect /proc/meminfo"
-    return 1
-  fi
-
-  log_info "Final memory component summary"
-  perf_mem_print_component_summary "$out_dir"
 
   return 0
 }

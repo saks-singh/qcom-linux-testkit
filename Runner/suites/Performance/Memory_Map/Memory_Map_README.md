@@ -24,7 +24,7 @@ cd /tmp/Runner/suites/Performance/Memory_Map
 ./run.sh
 ```
 
-A normal run prints progress messages while collection is happening, dumps selected debug summaries to stdout, and ends with a compact memory component table plus PASS/FAIL status.
+A normal run prints progress messages while collection is happening, prints the memory map metrics and the compact memory component table, then selected debug summaries (meminfo, top processes, DMA-BUF), and ends with the PASS/FAIL status. The table comes before the debug dumps so that it survives a serial console that drops the tail of a long burst of output (seen in LAVA); `VERBOSE=1` adds the artifact manifest and the reserved-memory, NHLOS, zram and KGSL dumps after them.
 
 The table's first five rows are the memory map of the Qualcomm Linux performance dashboard ("Measure memory map", <https://dragonwingdocs.qualcomm.com/System/Performance/performance-dashboards#measure-memory-map>), computed the same way from `/proc/meminfo`, `/proc/iomem` and `/proc/vmstat`. The rows below them are the inputs and extra counters.
 
@@ -97,7 +97,7 @@ The current `run.sh` flow performs the following high-level steps:
 6. Scans `/proc/*/smaps_rollup` for process memory accounting.
 7. Generates summaries for reserved memory, DMA-BUF, zram, and KGSL.
 8. Writes `memory_component_summary.txt`, `memory_map_fields.txt` and `metrics.txt`.
-9. Prints the memory map metrics, selected artifacts and the final memory component summary to stdout.
+9. Prints the memory map metrics and the final memory component summary to stdout, then the meminfo, top-process and DMA-BUF summaries (and, with `VERBOSE=1`, the manifest and the other artifacts).
 10. Emits PASS/FAIL result; under LAVA the yaml also sends `metrics.txt` as measurements.
 
 The progress messages are intentionally printed before slower steps, especially the process memory scan, so users can see that the test is still active.
@@ -227,7 +227,7 @@ perf_mem_collect_all <out_dir> <delay_secs> <top_process_count> <mount_debugfs> 
 
 ### `memory_component_summary.txt`
 
-This is the main human-readable report. It is also printed to stdout at the end of the run.
+This is the main human-readable report. It is also printed to stdout, right after the memory map metrics and before the debug summaries.
 
 It contains:
 
